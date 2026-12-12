@@ -1,0 +1,7 @@
+/build/
+/llvm-project/
+/scratch/
+perf.data*
+*.fdata
+*.tar
+*.tar.gz
