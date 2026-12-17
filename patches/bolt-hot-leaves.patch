@@ -1,0 +1,1240 @@
+diff --git a/bolt/include/bolt/Passes/Inliner.h b/bolt/include/bolt/Passes/Inliner.h
+index 5d9b96a2d915c133bb295c00632a59cb98b76067..bc0372cf7500c3b22faa418163a42a120f74f180 100644
+--- a/bolt/include/bolt/Passes/Inliner.h
++++ b/bolt/include/bolt/Passes/Inliner.h
+@@ -66,7 +66,10 @@ class Inliner : public BinaryFunctionPass {
+ 
+   void findInliningCandidates(BinaryContext &BC);
+ 
+-  bool inlineCallsInFunction(BinaryFunction &Function);
++  /// Choose whole groups of ordinary calls before modifying any function.
++  void selectHotLeaves(BinaryContext &BC, BinaryFunctionListType &Callers);
++
++  bool inlineCallsInFunction(BinaryFunction &Function, bool HotLeaves);
+ 
+   /// Inline a function call \p CallInst to function \p Callee.
+   ///
+diff --git a/bolt/lib/Passes/Inliner.cpp b/bolt/lib/Passes/Inliner.cpp
+index 775e4a36f39ea9054500ce88e4198670aed58e77..2a7b6bfb46e52aef3ec4fd18390bbb9a61558bc5 100644
+--- a/bolt/lib/Passes/Inliner.cpp
++++ b/bolt/lib/Passes/Inliner.cpp
+@@ -26,7 +26,13 @@
+ 
+ #include "bolt/Passes/Inliner.h"
+ #include "bolt/Core/MCPlus.h"
++#include "bolt/Utils/CommandLineOpts.h"
++#include "llvm/ADT/BitVector.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/MC/MCExpr.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Support/MathExtras.h"
++#include <algorithm>
+ 
+ #define DEBUG_TYPE "bolt-inliner"
+ 
+@@ -96,12 +102,34 @@ static cl::opt<bool> NoInline(
+     cl::desc("disable all inlining (overrides other inlining options)"),
+     cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> InlineHotLeaves(
++    "inline-hot-leaves",
++    cl::desc("inline hot single-block leaf functions under a code growth "
++             "budget (x86-64 ELF, requires relocations and branch profile; "
++             "explicit legacy inlining options take precedence)"),
++    cl::cat(BoltOptCategory));
++
++// Even an explicit false or zero is a request for the existing policy.
++static bool useHotLeaves() {
++  return InlineHotLeaves && !NoInline.getNumOccurrences() &&
++         !InlineAll.getNumOccurrences() &&
++         !InlineSmallFunctions.getNumOccurrences() &&
++         !InlineSmallFunctionsBytes.getNumOccurrences() &&
++         !ForceInlineFunctions.getNumOccurrences() &&
++         !SkipInlineFunctions.getNumOccurrences() &&
++         !InlineLimit.getNumOccurrences() &&
++         !InlineMaxIters.getNumOccurrences() &&
++         !InlineIgnoreLeafCFI.getNumOccurrences() &&
++         !InlineIgnoreCFI.getNumOccurrences() &&
++         !AdjustProfile.getNumOccurrences();
++}
++
+ /// This function returns true if any of inlining options are specified and the
+ /// inlining pass should be executed. Whenever a new inlining option is added,
+ /// this function should reflect the change.
+ bool inliningEnabled() {
+-  return !NoInline &&
+-         (InlineAll || InlineSmallFunctions || !ForceInlineFunctions.empty());
++  return !NoInline && (InlineAll || InlineSmallFunctions ||
++                       !ForceInlineFunctions.empty() || useHotLeaves());
+ }
+ 
+ bool mustConsider(const llvm::bolt::BinaryFunction &Function) {
+@@ -415,8 +443,6 @@ Inliner::inlineCall(BinaryBasicBlock &CallerBB,
+   // Restore the original execution count of the first inlined basic block.
+   FirstInlinedBB->setExecutionCount(FirstInlinedBBCount);
+ 
+-  CallerFunction.recomputeLandingPads();
+-
+   if (NextBB)
+     return std::make_pair(NextBB, NextBB->begin());
+ 
+@@ -426,39 +452,286 @@ Inliner::inlineCall(BinaryBasicBlock &CallerBB,
+   return std::make_pair(FirstInlinedBB, FirstInlinedBB->end());
+ }
+ 
+-bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
++namespace {
++
++/// Resolve the same primary-entry direct calls in planning and rewriting.
++BinaryFunction *getDirectCallee(BinaryFunction &Caller, const MCInst &Inst) {
++  BinaryContext &BC = Caller.getBinaryContext();
++  if (!BC.MIB->isCall(Inst) || MCPlus::getNumPrimeOperands(Inst) != 1 ||
++      !Inst.getOperand(0).isExpr())
++    return nullptr;
++  const MCSymbol *Target = BC.MIB->getTargetSymbol(Inst);
++  if (!Target)
++    return nullptr;
++
++  uint64_t EntryID = 0;
++  BinaryFunction *Callee = BC.getFunctionForSymbol(Target, &EntryID);
++  if (!Callee || EntryID != 0 || Callee == &Caller)
++    return nullptr;
++  return Callee;
++}
++
++bool hasBranchCounts(const BinaryFunction &BF) {
++  return BF.hasValidProfile() && !BF.hasInferredProfile() &&
++         (BF.getProfileFlags() & BinaryFunction::PF_BRANCH);
++}
++
++// Tighten (never override) the stock inliner's legality checks. In particular,
++// removing the call changes the stack pointer seen by the copied instructions.
++bool isStraightLineLeaf(const BinaryFunction &BF, unsigned ReturnOpcode,
++                        bool &WritesMemory) {
++  if (BF.size() != 1 || BF.isMultiEntry() || BF.hasJumpTables() ||
++      BF.hasUnknownControlFlow() || BF.hasSDTMarker() || BF.hasEHRanges() ||
++      BF.getLSDAAddress() || !BF.getFDEProgram().empty() || BF.isPLTFunction())
++    return false;
++
++  const BinaryBasicBlock &BB = BF.front();
++  // Never leave an empty caller block by inlining an empty function.
++  if (BB.size() < 2 || BB.pred_size() || BB.succ_size() || BB.isLandingPad() ||
++      !BB.hasProfile() || BB.getExecutionCount() != BF.getExecutionCount())
++    return false;
++
++  const BinaryContext &BC = BF.getBinaryContext();
++  const MCPlusBuilder &MIB = *BC.MIB;
++  const MCInst &Ret = BB.back();
++  if (Ret.getOpcode() != ReturnOpcode || Ret.getFlags() ||
++      MCPlus::getNumPrimeOperands(Ret))
++    return false;
++
++  WritesMemory = false;
++  const MCPhysReg SP = MIB.getStackPointer();
++  for (const MCInst &Inst : llvm::drop_end(BB)) {
++    // Accept the entry marker only at the original entry. inlineCall copies
++    // it and leaves the original function and its other references intact.
++    if (&Inst == &BB.front() && MIB.isTerminateBranch(Inst))
++      continue;
++    const MCInstrDesc &Desc = BC.MII->get(Inst.getOpcode());
++    if (MIB.isPseudo(Inst) || MIB.isPrefix(Inst) || MIB.isCall(Inst) ||
++        MIB.isReturn(Inst) || MIB.isBranch(Inst) || MIB.isTerminator(Inst) ||
++        MIB.isPush(Inst) || MIB.isPop(Inst) || MIB.isTerminateBranch(Inst) ||
++        Desc.isTrap() || Desc.hasUnmodeledSideEffects() ||
++        MIB.hasPCRelOperand(Inst) || MIB.hasDefOfPhysReg(Inst, SP) ||
++        MIB.hasUseOfPhysReg(Inst, SP))
++      return false;
++    WritesMemory |= Desc.mayStore();
++    for (const MCOperand &Op : MCPlus::primeOperands(Inst))
++      if (Op.isExpr() ||
++          (Op.isReg() && Op.getReg() && BC.MRI->regsOverlap(SP, Op.getReg())))
++        return false;
++  }
++  return true;
++}
++
++struct HotLeaf {
++  BinaryFunction *Callee;
++  InliningInfo Info;
++  unsigned SiteCost;
++  bool WritesMemory;
++  unsigned Cost{0};
++  uint64_t Calls{0};
++  uint64_t WideEntryPeak{0};
++};
++
++/// 0/1 knapsack over callees. Iterate capacities backwards so a group cannot
++/// pay for itself twice. A bit per (callee, capacity) suffices to reconstruct
++/// the solution. Strict improvement keeps the earlier input order on ties.
++BitVector chooseHotLeaves(ArrayRef<HotLeaf> Leaves, unsigned Budget) {
++  BitVector Selected(Leaves.size());
++  unsigned TotalCost = 0;
++  for (const HotLeaf &Leaf : Leaves)
++    TotalCost += Leaf.Cost;
++  if (TotalCost <= Budget) {
++    Selected.set();
++    return Selected;
++  }
++
++  const unsigned Width = Budget + 1;
++  SmallVector<uint64_t> Best(Width, 0);
++  BitVector Take(Leaves.size() * Width);
++  for (auto [I, Leaf] : llvm::enumerate(Leaves)) {
++    for (unsigned B = Budget; B >= Leaf.Cost; --B) {
++      const uint64_t Value = Best[B - Leaf.Cost] + Leaf.Calls;
++      if (Value > Best[B]) {
++        Best[B] = Value;
++        Take.set(I * Width + B);
++      }
++    }
++  }
++
++  // The first maximum is the least expensive optimal solution.
++  unsigned B = llvm::max_element(Best) - Best.begin();
++  for (size_t I = Leaves.size(); I > 0; --I) {
++    if (Take.test((I - 1) * Width + B)) {
++      Selected.set(I - 1);
++      B -= Leaves[I - 1].Cost;
++    }
++  }
++  return Selected;
++}
++} // namespace
++
++void Inliner::selectHotLeaves(BinaryContext &BC,
++                              BinaryFunctionListType &Callers) {
++  const uint64_t Insns = BC.InitialDynoStats[DynoStats::INSTRUCTIONS];
++  if (!BC.isELF() || BC.TheTriple->getArch() != Triple::x86_64 ||
++      !BC.HasRelocations || BC.IsLinuxKernel || opts::Instrument ||
++      !BC.OldTextSectionSize || !Insns || BC.getBinaryFunctions().empty())
++    return;
++
++  // At least 1000 calls per million instructions. Round up without
++  // multiplying possibly large profile counts.
++  const uint64_t MinCalls = llvm::divideCeil(Insns, uint64_t(1000));
++  const unsigned Budget =
++      std::clamp<uint64_t>(BC.OldTextSectionSize / 512, 256, 1024);
++  constexpr unsigned MaxSiteGrowth = 8;
++  constexpr unsigned WideEntryBytes = 64;
++
++  MCInst Ret, Call;
++  BC.MIB->createReturn(Ret);
++  BC.MIB->createCall(Call, BC.getBinaryFunctions().begin()->second.getSymbol(),
++                     BC.Ctx.get());
++  const uint64_t CallSize = BC.computeInstructionSize(Call);
++  DenseMap<const BinaryFunction *, HotLeaf> Groups;
++  for (auto &[Address, BF] : BC.getBinaryFunctions()) {
++    bool WritesMemory;
++    if (!shouldOptimize(BF) || !hasBranchCounts(BF) ||
++        BF.getExecutionCount() < MinCalls ||
++        !isStraightLineLeaf(BF, Ret.getOpcode(), WritesMemory))
++      continue;
++    const InliningInfo Info = getInliningInfo(BF);
++    if (Info.Type != INL_ANY ||
++        Info.SizeAfterInlining > CallSize + MaxSiteGrowth)
++      continue;
++    // Even a size-neutral site consumes budget. Do not let estimated
++    // shrinkage at one location subsidize arbitrary duplication elsewhere.
++    const unsigned Charge = Info.SizeAfterInlining > CallSize
++                                ? Info.SizeAfterInlining - CallSize
++                                : 1;
++    Groups.try_emplace(&BF, HotLeaf{&BF, Info, Charge, WritesMemory});
++  }
++  if (Groups.empty())
++    return;
++
++  for (auto &[Address, Caller] : BC.getBinaryFunctions()) {
++    if (!shouldOptimize(Caller))
++      continue;
++    for (const BinaryBasicBlock &BB : Caller) {
++      for (auto II = BB.begin(); II != BB.end(); ++II) {
++        const MCInst &Inst = *II;
++        BinaryFunction *Target = getDirectCallee(Caller, Inst);
++        if (!Target || BC.MIB->isTailCall(Inst))
++          continue;
++        auto It = Groups.find(Target);
++        if (It == Groups.end())
++          continue;
++
++        HotLeaf &G = It->second;
++        // A standalone prefix must not attach to a copied instruction.
++        auto First = II;
++        while (First != BB.begin() && BC.MIB->isPseudo(*std::prev(First)))
++          --First;
++        const auto *Ref =
++            dyn_cast<MCSymbolRefExpr>(Inst.getOperand(0).getExpr());
++        // Reject the whole group for unknown or inconsistent counts. Known
++        // zeroes contribute no benefit but still consume static space.
++        if (Inst.getOpcode() != Call.getOpcode() || Inst.getFlags() ||
++            (First != BB.begin() && BC.MIB->isPrefix(*std::prev(First))) ||
++            !Ref || Ref->getSpecifier() || BC.MIB->isInvoke(Inst) ||
++            !BB.hasProfile() || !hasBranchCounts(Caller) ||
++            BB.getExecutionCount() > Target->getExecutionCount() - G.Calls ||
++            G.SiteCost > Budget - G.Cost) {
++          Groups.erase(It);
++          if (Groups.empty())
++            return;
++          continue;
++        }
++        G.Calls += BB.getExecutionCount();
++        G.Cost += G.SiteCost;
++        // Growing a long entry block can shift the rest of a hot caller.
++        // Track the largest single-site exposure, not the sum of calls
++        // from sites that may be in unrelated functions.
++        if (G.Info.SizeAfterInlining > CallSize && BB.isEntryPoint() &&
++            BB.getOriginalSize() >= WideEntryBytes)
++          G.WideEntryPeak = std::max(G.WideEntryPeak, BB.getExecutionCount());
++        // Keep only potential callers for the rewriting scan. Recheck group
++        // membership there since a later site or the budget can veto a group.
++        if (Callers.empty() || Callers.back() != &Caller)
++          Callers.push_back(&Caller);
++      }
++    }
++  }
++
++  SmallVector<HotLeaf> Leaves;
++  uint64_t Remaining = Insns;
++  // Iterate the address-ordered function map, not the pointer-keyed map.
++  for (auto &[Address, BF] : BC.getBinaryFunctions()) {
++    auto It = Groups.find(&BF);
++    if (It == Groups.end())
++      continue;
++    const HotLeaf &G = It->second;
++    // Doubling the original site footprint can increase front-end pressure.
++    // For stores, the memory dependency can dominate the saved call/return.
++    uint64_t Scale = G.SiteCost > CallSize || G.WritesMemory ? 500 : 1000;
++    // The inliner copies ENDBR and retains the original entry. If the
++    // selected calls would also take the callee's count to zero, the
++    // original entry can move out of the hot layout. Require an extra
++    // factor of two in call density for this combination.
++    const bool EntryMarker = BC.MIB->isTerminateBranch(BF.front().front());
++    if (EntryMarker && G.Calls == BF.getExecutionCount())
++      Scale /= 2;
++    const uint64_t RequiredCalls = llvm::divideCeil(Insns, Scale);
++    if (opts::Verbosity && G.Calls)
++      BC.outs() << "BOLT-INFO: leaf threshold " << BF << ", calls " << G.Calls
++                << ", minimum " << RequiredCalls << ", site cost " << G.SiteCost
++                << ", memory store " << unsigned(G.WritesMemory) << ", entries "
++                << BF.getExecutionCount() << ", entry marker "
++                << unsigned(EntryMarker) << ", wide entry peak "
++                << G.WideEntryPeak << '\n';
++    // Keep the call if one growing site in an already long entry block
++    // accounts for at least half the callee's observed entries.
++    const uint64_t Half = llvm::divideCeil(BF.getExecutionCount(), uint64_t(2));
++    if (G.Calls < RequiredCalls || G.Calls < Half || G.WideEntryPeak >= Half)
++      continue;
++    // A call is an instruction. This also bounds the DP to <= 1000 rows,
++    // <= 1025 columns and makes every sum of dynamic counts representable.
++    if (G.Calls > Remaining)
++      return;
++    Remaining -= G.Calls;
++    Leaves.push_back(G);
++  }
++
++  const BitVector Selected = chooseHotLeaves(Leaves, Budget);
++  unsigned Used = 0;
++  for (unsigned I : Selected.set_bits()) {
++    const HotLeaf &G = Leaves[I];
++    InliningCandidates.emplace(G.Callee, G.Info);
++    Used += G.Cost;
++    if (opts::Verbosity)
++      BC.outs() << "BOLT-INFO: hot leaf " << *G.Callee << ", calls " << G.Calls
++                << ", estimated cost " << G.Cost << '\n';
++  }
++  if (opts::Verbosity)
++    BC.outs() << "BOLT-INFO: selected " << Selected.count() << " of "
++              << Leaves.size() << " hot leaves, estimated cost " << Used << '/'
++              << Budget << " bytes\n";
++}
++
++bool Inliner::inlineCallsInFunction(BinaryFunction &Function, bool HotLeaves) {
+   BinaryContext &BC = Function.getBinaryContext();
+   std::vector<BinaryBasicBlock *> Blocks(Function.getLayout().block_begin(),
+                                          Function.getLayout().block_end());
+-  llvm::sort(
+-      Blocks, [](const BinaryBasicBlock *BB1, const BinaryBasicBlock *BB2) {
+-        return BB1->getKnownExecutionCount() > BB2->getKnownExecutionCount();
+-      });
++  if (!HotLeaves)
++    llvm::sort(
++        Blocks, [](const BinaryBasicBlock *BB1, const BinaryBasicBlock *BB2) {
++          return BB1->getKnownExecutionCount() > BB2->getKnownExecutionCount();
++        });
+ 
+   bool DidInlining = false;
+   for (BinaryBasicBlock *BB : Blocks) {
+     for (auto InstIt = BB->begin(); InstIt != BB->end();) {
+       MCInst &Inst = *InstIt;
+-      if (!BC.MIB->isCall(Inst) || MCPlus::getNumPrimeOperands(Inst) != 1 ||
+-          !Inst.getOperand(0).isExpr()) {
+-        ++InstIt;
+-        continue;
+-      }
+-
+-      const MCSymbol *TargetSymbol = BC.MIB->getTargetSymbol(Inst);
+-      assert(TargetSymbol && "target symbol expected for direct call");
+-
+-      // Don't inline calls to a secondary entry point in a target function.
+-      uint64_t EntryID = 0;
+-      BinaryFunction *TargetFunction =
+-          BC.getFunctionForSymbol(TargetSymbol, &EntryID);
+-      if (!TargetFunction || EntryID != 0) {
+-        ++InstIt;
+-        continue;
+-      }
+-
+-      // Don't do recursive inlining.
+-      if (TargetFunction == &Function) {
++      BinaryFunction *TargetFunction = getDirectCallee(Function, Inst);
++      if (!TargetFunction || (HotLeaves && BC.MIB->isTailCall(Inst))) {
+         ++InstIt;
+         continue;
+       }
+@@ -480,10 +753,11 @@ bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
+         SizeAfterInlining =
+             IInfo->second.SizeAfterTailCallInlining - getSizeOfTailCallInst(BC);
+       else
+-        SizeAfterInlining =
+-            IInfo->second.SizeAfterInlining - getSizeOfCallInst(BC);
++        SizeAfterInlining = int64_t(IInfo->second.SizeAfterInlining) -
++                            int64_t(getSizeOfCallInst(BC));
+ 
+-      if (!opts::InlineAll && !opts::mustConsider(*TargetFunction)) {
++      if (!HotLeaves && !opts::InlineAll &&
++          !opts::mustConsider(*TargetFunction)) {
+         if (!opts::InlineSmallFunctions ||
+             SizeAfterInlining > opts::InlineSmallFunctionsBytes) {
+           ++InstIt;
+@@ -525,6 +799,11 @@ bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
+ 
+       std::tie(BB, InstIt) = inlineCall(*BB, InstIt, *TargetFunction);
+ 
++      // A selected leaf replaces a non-invoke with straight-line instructions.
++      // It cannot add blocks or change an exceptional edge.
++      if (!HotLeaves)
++        Function.recomputeLandingPads();
++
+       DidInlining = true;
+       TotalInlinedBytes += SizeAfterInlining;
+ 
+@@ -532,7 +811,7 @@ bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
+       NumInlinedDynamicCalls += BB->getExecutionCount();
+ 
+       // Subtract basic block execution count from the callee execution count.
+-      if (opts::AdjustProfile)
++      if (HotLeaves || opts::AdjustProfile)
+         TargetFunction->adjustExecutionCount(BB->getKnownExecutionCount());
+ 
+       // Check if the caller inlining status has to be adjusted.
+@@ -557,6 +836,10 @@ bool Inliner::inlineCallsInFunction(BinaryFunction &Function) {
+ Error Inliner::runOnFunctions(BinaryContext &BC) {
+   opts::syncOptions();
+ 
++  const bool HotLeaves = opts::useHotLeaves();
++  if (opts::InlineHotLeaves && !HotLeaves && opts::Verbosity)
++    BC.outs() << "BOLT-INFO: explicit inlining options take precedence over "
++                 "--inline-hot-leaves\n";
+   if (!opts::inliningEnabled())
+     return Error::success();
+ 
+@@ -568,25 +851,30 @@ Error Inliner::runOnFunctions(BinaryContext &BC) {
+ 
+     InlinedOnce = false;
+ 
+-    InliningCandidates.clear();
+-    findInliningCandidates(BC);
+-
+     BinaryFunctionListType ConsideredFunctions;
+-    for (auto &BFI : BC.getBinaryFunctions()) {
+-      BinaryFunction &Function = BFI.second;
+-      if (!shouldOptimize(Function))
+-        continue;
+-      ConsideredFunctions.push_back(&Function);
++    InliningCandidates.clear();
++    if (HotLeaves) {
++      selectHotLeaves(BC, ConsideredFunctions);
++      if (InliningCandidates.empty())
++        return Error::success();
++    } else {
++      findInliningCandidates(BC);
++      for (auto &BFI : BC.getBinaryFunctions()) {
++        BinaryFunction &Function = BFI.second;
++        if (!shouldOptimize(Function))
++          continue;
++        ConsideredFunctions.push_back(&Function);
++      }
++      llvm::sort(ConsideredFunctions, [](const BinaryFunction *A,
++                                         const BinaryFunction *B) {
++        return B->getKnownExecutionCount() < A->getKnownExecutionCount();
++      });
+     }
+-    llvm::sort(ConsideredFunctions, [](const BinaryFunction *A,
+-                                       const BinaryFunction *B) {
+-      return B->getKnownExecutionCount() < A->getKnownExecutionCount();
+-    });
+     for (BinaryFunction *Function : ConsideredFunctions) {
+       if (opts::InlineLimit && NumInlinedCallSites >= opts::InlineLimit)
+         break;
+ 
+-      const bool DidInline = inlineCallsInFunction(*Function);
++      const bool DidInline = inlineCallsInFunction(*Function, HotLeaves);
+ 
+       if (DidInline)
+         Modified.insert(Function);
+@@ -595,7 +883,7 @@ Error Inliner::runOnFunctions(BinaryContext &BC) {
+     }
+ 
+     ++NumIters;
+-  } while (InlinedOnce && NumIters < opts::InlineMaxIters);
++  } while (!HotLeaves && InlinedOnce && NumIters < opts::InlineMaxIters);
+ 
+   if (NumInlinedCallSites)
+     BC.outs() << "BOLT-INFO: inlined " << NumInlinedDynamicCalls << " calls at "
+diff --git a/bolt/test/X86/inline-hot-leaves-budget.s b/bolt/test/X86/inline-hot-leaves-budget.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..61cdcaeaa30ec0f4af62b7993360bda5f4011182
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-budget.s
+@@ -0,0 +1,67 @@
++## The .text size gives a 256 byte budget. All bodies add 8 bytes per site.
++## Taking A first (32 sites, 3200 calls) loses to B+C (16+16 sites, 4480
++## calls). D has too many copies, even though it would be the hottest group.
++## E ties C, so keep the earlier callee C. Do not take a fraction of a group.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves -v=1 -o %t.hot | FileCheck %s
++# RUN: llvm-objdump -d %t.hot | FileCheck %s --check-prefix=ASM
++# CHECK: BOLT-INFO: hot leaf B, calls 2400, estimated cost 128
++# CHECK: BOLT-INFO: hot leaf C, calls 2080, estimated cost 128
++# CHECK: BOLT-INFO: selected 2 of 4 hot leaves, estimated cost 256/256 bytes
++# CHECK: BOLT-INFO: inlined 4480 calls at 32 call sites in 1 iteration(s).
++# ASM-LABEL: <_start>:
++# ASM-COUNT-32: callq {{.*}}<A>
++# ASM-LABEL: <callerB>:
++# ASM-NOT: callq
++# ASM-LABEL: <callerC>:
++# ASM-NOT: callq
++# ASM-LABEL: <callerD>:
++# ASM-COUNT-33: callq {{.*}}<D>
++# ASM-LABEL: <callerE>:
++# ASM-COUNT-16: callq {{.*}}<E>
++
++.text
++.macro calls name, callee, sites
++.globl \name
++.type \name,@function
++\name:
++  .rept \sites
++  call \callee
++  .endr
++  ret
++.size \name, .-\name
++.endm
++
++.macro leaf name, value
++.globl \name
++.type \name,@function
++\name:
++  movabsq $\value, %rax
++  addq %rdi, %rax
++  ret
++.size \name, .-\name
++.endm
++
++calls _start, A, 32
++calls callerB, B, 16
++calls callerC, C, 16
++calls callerD, D, 33
++calls callerE, E, 16
++leaf A, 0x123456789abc01
++leaf B, 0x123456789abc02
++leaf C, 0x123456789abc03
++leaf D, 0x123456789abc04
++leaf E, 0x123456789abc05
++
++# FDATA: 0 [unknown] 0 1 _start 0 0 100
++# FDATA: 0 [unknown] 0 1 callerB 0 0 150
++# FDATA: 0 [unknown] 0 1 callerC 0 0 130
++# FDATA: 0 [unknown] 0 1 callerD 0 0 300
++# FDATA: 0 [unknown] 0 1 callerE 0 0 130
++# FDATA: 0 [unknown] 0 1 A 0 0 3200
++# FDATA: 0 [unknown] 0 1 B 0 0 2400
++# FDATA: 0 [unknown] 0 1 C 0 0 2080
++# FDATA: 0 [unknown] 0 1 D 0 0 9900
++# FDATA: 0 [unknown] 0 1 E 0 0 2080
+diff --git a/bolt/test/X86/inline-hot-leaves-entry.s b/bolt/test/X86/inline-hot-leaves-entry.s
+new file mode 100755
+index 0000000000000000000000000000000000000000..28dc1defd569329f44fa4dad25cb576fa94659d7
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-entry.s
+@@ -0,0 +1,84 @@
++## Removing the last profiled call doubles the heat requirement only
++## for entries carrying ENDBR. This compounds with the growth guard.
++## I = 9 + 2 + 2*2 + 2*2 + 4*3 + 969 = 1000. One more instruction
++## crosses all three density boundaries without changing any call count.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: link_fdata %s %t.o %t.exact
++# RUN: sed 's/969$/970/' %t.exact > %t.below
++# RUN: llvm-bolt %t.exe --data %t.exact --inline-hot-leaves --lite=0 -v=1 -o %t.on \
++# RUN:   | FileCheck %s --check-prefix=STATS
++# RUN: llvm-objdump --disassemble-symbols=_start %t.on | FileCheck %s --check-prefix=ON
++# RUN: llvm-bolt %t.exe --data %t.below --inline-hot-leaves --lite=0 -o %t.off
++# RUN: llvm-objdump --disassemble-symbols=_start %t.off | FileCheck %s --check-prefix=OFF
++# STATS: leaf threshold plain, calls 1, minimum 1, site cost 1, memory store 0, entries 1, entry marker 0
++# STATS: leaf threshold partial, calls 1, minimum 1, site cost 1, memory store 0, entries 2, entry marker 1
++# STATS: leaf threshold marked, calls 2, minimum 2, site cost 1, memory store 0, entries 2, entry marker 1
++# STATS: leaf threshold growing, calls 4, minimum 4, site cost 6, memory store 0, entries 4, entry marker 1
++# STATS: inlined 8 calls at 8 call sites
++# ON-LABEL: <_start>:
++# ON-NOT: call
++# ON: movq
++# ON-COUNT-7: endbr64
++# ON-NOT: call
++# ON: retq
++# OFF-LABEL: <_start>:
++# OFF: callq {{.*}}<plain>
++# OFF: callq {{.*}}<partial>
++# OFF-COUNT-2: callq {{.*}}<marked>
++# OFF-COUNT-4: callq {{.*}}<growing>
++
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 1
++  call plain
++  call partial
++  call marked
++  call marked
++  call growing
++  call growing
++  call growing
++  call growing
++  ret
++.size _start, .-_start
++
++.globl plain
++.type plain,@function
++plain:
++# FDATA: 0 [unknown] 0 1 plain 0 0 1
++  movq (%rdi), %rax
++  ret
++.size plain, .-plain
++
++.globl partial
++.type partial,@function
++partial:
++# FDATA: 0 [unknown] 0 1 partial 0 0 2
++  endbr64
++  ret
++.size partial, .-partial
++
++.globl marked
++.type marked,@function
++marked:
++# FDATA: 0 [unknown] 0 1 marked 0 0 2
++  endbr64
++  ret
++.size marked, .-marked
++
++.globl growing
++.type growing,@function
++growing:
++# FDATA: 0 [unknown] 0 1 growing 0 0 4
++  endbr64
++  movq 0x120(%rdi), %rax
++  ret
++.size growing, .-growing
++
++.globl filler
++.type filler,@function
++filler:
++# FDATA: 0 [unknown] 0 1 filler 0 0 969
++  ret
++.size filler, .-filler
+diff --git a/bolt/test/X86/inline-hot-leaves-growth.s b/bolt/test/X86/inline-hot-leaves-growth.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..996cf6050d374f5a3c45bbaf73c8c69c03ce9308
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-growth.s
+@@ -0,0 +1,74 @@
++## I = 5 caller instructions + 2 + 3 + 2*3 in callees + 984 returns.
++## A 10-byte body grows the site by one 5-byte CALL. It needs one counted
++## call per 1000 instructions. An 11-byte body needs two. One more filler
++## return moves both boundary cases just below the required density.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: link_fdata %s %t.o %t.exact
++# RUN: sed 's/984$/985/' %t.exact > %t.below
++# RUN: llvm-bolt %t.exe --data %t.exact --inline-hot-leaves --lite=0 -o %t.on \
++# RUN:   | FileCheck %s --check-prefix=STATS
++# RUN: llvm-objdump --disassemble-symbols=_start %t.on | FileCheck %s --check-prefix=ON
++# RUN: llvm-bolt %t.exe --data %t.below --inline-hot-leaves --lite=0 -o %t.off
++# RUN: llvm-objdump --disassemble-symbols=_start %t.off | FileCheck %s --check-prefix=OFF
++# STATS: inlined 3 calls at 3 call sites
++# ON-LABEL: <_start>:
++# ON-NOT: call
++# ON: movabsq
++# ON: callq {{.*}}<large_once>
++# ON-NOT: call
++# ON: movq
++# ON: addq
++# ON-NOT: call
++# ON: movq
++# ON: addq
++# ON-NOT: call
++# ON: retq
++# OFF-LABEL: <_start>:
++# OFF: callq {{.*}}<small_once>
++# OFF: callq {{.*}}<large_once>
++# OFF-COUNT-2: callq {{.*}}<large_twice>
++
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 1
++  call small_once
++  call large_once
++  call large_twice
++  call large_twice
++  ret
++.size _start, .-_start
++
++.globl small_once
++.type small_once,@function
++small_once:
++# FDATA: 0 [unknown] 0 1 small_once 0 0 1
++  movabsq $0x11223344556677, %rax
++  ret
++.size small_once, .-small_once
++
++.globl large_once
++.type large_once,@function
++large_once:
++# FDATA: 0 [unknown] 0 1 large_once 0 0 1
++  movq 288(%rdi), %rcx
++  addq $1, %rcx
++  ret
++.size large_once, .-large_once
++
++.globl large_twice
++.type large_twice,@function
++large_twice:
++# FDATA: 0 [unknown] 0 1 large_twice 0 0 2
++  movq 288(%rdi), %rdx
++  addq $1, %rdx
++  ret
++.size large_twice, .-large_twice
++
++.globl filler
++.type filler,@function
++filler:
++# FDATA: 0 [unknown] 0 1 filler 0 0 984
++  ret
++.size filler, .-filler
+diff --git a/bolt/test/X86/inline-hot-leaves-guards.s b/bolt/test/X86/inline-hot-leaves-guards.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..d92db53e97dfba724cc26bcca5cd5e5b586e7c02
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-guards.s
+@@ -0,0 +1,112 @@
++## A known zero still consumes one unit. Unknown counts or more calls than
++## entries must veto the entire target, including its otherwise hot sites.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves --lite=0 -v=1 \
++# RUN:   -o %t.on | FileCheck %s --check-prefix=SELECT
++# RUN: llvm-objdump -d %t.on | FileCheck %s --check-prefix=ASM
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves --inline-limit=0 \
++# RUN:   -v=1 -o %t.legacy | FileCheck %s --check-prefix=OLD
++# SELECT: hot leaf valid, calls 100, estimated cost 2
++# SELECT: inlined 100 calls at 2 call sites
++# OLD: explicit inlining options take precedence over --inline-hot-leaves
++# ASM-LABEL: <_start>:
++# ASM-NOT: callq {{.*}}<valid>
++# ASM: incl
++# ASM: callq {{.*}}<unknown_site>
++# ASM: callq {{.*}}<conflict>
++# ASM: callq {{.*}}<empty>
++# ASM: callq {{.*}}<alias_sp>
++# ASM: callq {{.*}}<stack>
++# ASM: callq {{.*}}<recursive>
++# ASM: callq {{.*}}<multi>
++# ASM-LABEL: <zero_caller>:
++# ASM-NOT: callq
++# ASM: incl
++# ASM-LABEL: <unprofiled>:
++# ASM: callq {{.*}}<unknown_site>
++
++.text
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 100
++  call valid
++  call unknown_site
++  call conflict
++  call empty
++  call alias_sp
++  call stack
++  call recursive
++  call multi
++  call multi+2
++  ret
++.size _start, .-_start
++
++.globl zero_caller
++.type zero_caller,@function
++zero_caller:
++# FDATA: 0 [unknown] 0 1 zero_caller 0 0 0
++  call valid
++  ret
++.size zero_caller, .-zero_caller
++
++.globl unprofiled
++.type unprofiled,@function
++unprofiled:
++  call unknown_site
++  ret
++.size unprofiled, .-unprofiled
++
++.macro begin name
++.globl \name
++.type \name,@function
++\name:
++.endm
++
++.macro finish name
++  ret
++.size \name, .-\name
++.endm
++
++begin valid
++# FDATA: 0 [unknown] 0 1 valid 0 0 100
++  incl %eax
++finish valid
++
++begin unknown_site
++# FDATA: 0 [unknown] 0 1 unknown_site 0 0 100
++  incl %eax
++finish unknown_site
++
++begin conflict
++# FDATA: 0 [unknown] 0 1 conflict 0 0 99
++  incl %eax
++finish conflict
++
++begin empty
++# FDATA: 0 [unknown] 0 1 empty 0 0 100
++finish empty
++
++begin alias_sp
++# FDATA: 0 [unknown] 0 1 alias_sp 0 0 100
++  movl %esp, %eax
++finish alias_sp
++
++begin stack
++# FDATA: 0 [unknown] 0 1 stack 0 0 100
++  pushq %rcx
++  popq %rax
++finish stack
++
++begin recursive
++# FDATA: 0 [unknown] 0 1 recursive 0 0 100
++  call recursive
++finish recursive
++
++begin multi
++# FDATA: 0 [unknown] 0 1 multi 0 0 200
++  incl %eax
++  incl %eax
++finish multi
+diff --git a/bolt/test/X86/inline-hot-leaves-store.s b/bolt/test/X86/inline-hot-leaves-store.s
+new file mode 100755
+index 0000000000000000000000000000000000000000..4bde180f65ed7ee86d89dcdce853028b21a6f544
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-store.s
+@@ -0,0 +1,71 @@
++## The three bodies all fit in a single CALL. The read-only leaf is
++## eligible at H/I = 1/1000. Stores (including a read-modify-write) need
++## H/I >= 2/1000. I = 5 caller instructions + 2 + 2 + 2*2 + 987 = 1000.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: link_fdata %s %t.o %t.exact
++# RUN: sed 's/987$/988/' %t.exact > %t.below
++# RUN: llvm-bolt %t.exe --data %t.exact --inline-hot-leaves --lite=0 -v=1 -o %t.on \
++# RUN:   | FileCheck %s --check-prefix=STATS
++# RUN: llvm-objdump --disassemble-symbols=_start %t.on | FileCheck %s --check-prefix=ON
++# RUN: llvm-bolt %t.exe --data %t.below --inline-hot-leaves --lite=0 -o %t.off
++# RUN: llvm-objdump --disassemble-symbols=_start %t.off | FileCheck %s --check-prefix=OFF
++# STATS: leaf threshold read_once, calls 1, minimum 1, site cost 1, memory store 0
++# STATS: leaf threshold write_once, calls 1, minimum 2, site cost 1, memory store 1
++# STATS: leaf threshold update_twice, calls 2, minimum 2, site cost 1, memory store 1
++# STATS: inlined 3 calls at 3 call sites
++# ON-LABEL: <_start>:
++# ON-NOT: call
++# ON: movq
++# ON: callq {{.*}}<write_once>
++# ON-NOT: call
++# ON: incl
++# ON: incl
++# ON-NOT: call
++# ON: retq
++# OFF-LABEL: <_start>:
++# OFF: callq {{.*}}<read_once>
++# OFF: callq {{.*}}<write_once>
++# OFF-COUNT-2: callq {{.*}}<update_twice>
++
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 1
++  call read_once
++  call write_once
++  call update_twice
++  call update_twice
++  ret
++.size _start, .-_start
++
++.globl read_once
++.type read_once,@function
++read_once:
++# FDATA: 0 [unknown] 0 1 read_once 0 0 1
++  movq (%rdi), %rax
++  ret
++.size read_once, .-read_once
++
++.globl write_once
++.type write_once,@function
++write_once:
++# FDATA: 0 [unknown] 0 1 write_once 0 0 1
++  movq %rax, (%rdi)
++  ret
++.size write_once, .-write_once
++
++.globl update_twice
++.type update_twice,@function
++update_twice:
++# FDATA: 0 [unknown] 0 1 update_twice 0 0 2
++  incl 12(%rdi)
++  ret
++.size update_twice, .-update_twice
++
++.globl filler
++.type filler,@function
++filler:
++# FDATA: 0 [unknown] 0 1 filler 0 0 987
++  ret
++.size filler, .-filler
+diff --git a/bolt/test/X86/inline-hot-leaves-threshold.s b/bolt/test/X86/inline-hot-leaves-threshold.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..8af442f8c8995c50d8dcf0d9626a81fe35a61c0d
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-threshold.s
+@@ -0,0 +1,61 @@
++## I = 2 caller instructions + 2 callee instructions + 996 filler returns.
++## H = 1 passes exactly at I/1000. One more filler return must veto it.
++## The indirect call and tail jump in other remain in the program.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: link_fdata %s %t.o %t.ok
++# RUN: sed 's/996$/997/' %t.ok > %t.low
++# RUN: llvm-bolt %t.exe --data %t.ok --inline-hot-leaves --lite=0 -o %t.on \
++# RUN:   | FileCheck %s --check-prefix=INFO
++# RUN: llvm-objdump -d %t.on | FileCheck %s --check-prefix=ON
++# RUN: llvm-bolt %t.exe --data %t.low --inline-hot-leaves --lite=0 -o %t.off
++# RUN: llvm-objdump -d %t.off | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe --data %t.ok --inline-hot-leaves --relocs=0 --lite=0 -o %t.fixed
++# RUN: llvm-objdump -d %t.fixed | FileCheck %s --check-prefix=OFF
++# RUN: echo "no_lbr" > %t.samples
++# RUN: echo "1 _start 0 100" >> %t.samples
++# RUN: echo "1 leaf 0 100" >> %t.samples
++# RUN: llvm-bolt %t.exe --data %t.samples --inline-hot-leaves --lite=0 -o %t.basic \
++# RUN:   | FileCheck %s --check-prefix=BASIC
++# RUN: llvm-objdump -d %t.basic | FileCheck %s --check-prefix=OFF
++# BASIC: operating with basic samples profiling data
++# INFO: inlined 1 calls at 1 call sites
++# ON-LABEL: <_start>:
++# ON-NOT: callq
++# ON: incl
++# ON: retq
++# ON-LABEL: <other>:
++# ON: callq *%rcx
++# ON: jmp {{.*}}<leaf>
++# OFF-LABEL: <_start>:
++# OFF: callq {{.*}}<leaf>
++
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 1
++  call leaf
++  ret
++.size _start, .-_start
++
++.globl other
++.type other,@function
++other:
++  call *%rcx
++  jmp leaf
++.size other, .-other
++
++.globl leaf
++.type leaf,@function
++leaf:
++# FDATA: 0 [unknown] 0 1 leaf 0 0 1
++  incl %eax
++  ret
++.size leaf, .-leaf
++
++.globl filler
++.type filler,@function
++filler:
++# FDATA: 0 [unknown] 0 1 filler 0 0 996
++  ret
++.size filler, .-filler
+diff --git a/bolt/test/X86/inline-hot-leaves-wide.s b/bolt/test/X86/inline-hot-leaves-wide.s
+new file mode 100755
+index 0000000000000000000000000000000000000000..ecd963891309a9b51e3920d5ed8be3e7095e820b
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves-wide.s
+@@ -0,0 +1,95 @@
++## A single site in a long entry block only vetoes a growing group
++## when it covers at least half of the callee's entries.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves --lite=0 -v=1 -o %t.on \
++# RUN:   | FileCheck %s --check-prefix=STATS
++# RUN: llvm-objdump -d %t.on | FileCheck %s --check-prefix=ON
++# STATS: leaf threshold narrow, calls 1, minimum 1, site cost 5, memory store 0, entries 1, entry marker 0, wide entry peak 0
++# STATS: leaf threshold dominant, calls 5, minimum 1, site cost 5, memory store 0, entries 10, entry marker 0, wide entry peak 5
++# STATS: leaf threshold minority, calls 5, minimum 1, site cost 5, memory store 0, entries 9, entry marker 0, wide entry peak 4
++# STATS: leaf threshold shrinking, calls 1, minimum 1, site cost 1, memory store 0, entries 1, entry marker 0, wide entry peak 0
++# STATS: inlined 7 calls at 4 call sites
++# ON-LABEL: <_start>:
++# ON-NOT: call
++# ON: movabsq
++# ON-LABEL: <wide>:
++# ON: callq {{.*}}<dominant>
++# ON-LABEL: <less>:
++# ON-NOT: call
++# ON: movabsq
++# ON-LABEL: <another>:
++# ON-NOT: call
++# ON: movabsq
++# ON-LABEL: <compact>:
++# ON-NOT: call
++# ON: movq
++# ON: retq
++
++.text
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 1
++  ## 57 + 5 + 1 = 63 input bytes.
++  .rept 27
++    addl %edx, %ecx
++  .endr
++  movq %rdi, %rsi
++  call narrow
++  ret
++.size _start, .-_start
++
++.macro long_entry caller, leaf
++.globl \caller
++.type \caller,@function
++\caller:
++  ## 58 + 5 + 1 = 64 input bytes.
++  .rept 29
++    addl %edx, %ecx
++  .endr
++  call \leaf
++  ret
++.size \caller, .-\caller
++.endm
++
++# FDATA: 0 [unknown] 0 1 wide 0 0 5
++long_entry wide, dominant
++# FDATA: 0 [unknown] 0 1 less 0 0 4
++long_entry less, minority
++
++.globl another
++.type another,@function
++another:
++# FDATA: 0 [unknown] 0 1 another 0 0 1
++  call minority
++  ret
++.size another, .-another
++
++# FDATA: 0 [unknown] 0 1 compact 0 0 1
++long_entry compact, shrinking
++
++.macro growing name
++.globl \name
++.type \name,@function
++\name:
++  movabsq $0x11223344556677, %rax
++  ret
++.size \name, .-\name
++.endm
++
++# FDATA: 0 [unknown] 0 1 narrow 0 0 1
++growing narrow
++# FDATA: 0 [unknown] 0 1 dominant 0 0 10
++growing dominant
++# FDATA: 0 [unknown] 0 1 minority 0 0 9
++growing minority
++
++.globl shrinking
++.type shrinking,@function
++shrinking:
++# FDATA: 0 [unknown] 0 1 shrinking 0 0 1
++  movq (%rdi), %rax
++  ret
++.size shrinking, .-shrinking
+diff --git a/bolt/test/X86/inline-hot-leaves.s b/bolt/test/X86/inline-hot-leaves.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..24f61f6178348f34b097a08434ea41293f00acfe
+--- /dev/null
++++ b/bolt/test/X86/inline-hot-leaves.s
+@@ -0,0 +1,136 @@
++## The 13-byte body grows a call by 8 bytes. Its 100 counted calls cover
++## exactly half the entries. A one-byte larger leaf and a 100/201 leaf fail.
++# RUN: llvm-mc -filetype=obj -triple=x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: ld.lld -q %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves -o %t.hot | FileCheck %s --check-prefix=INFO
++# RUN: llvm-objdump --disassemble-symbols=_start %t.hot | FileCheck %s --check-prefix=HOT
++# RUN: llvm-bolt %t.exe --data %t.fdata -o %t.base
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves=0 -o %t.off
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves --no-inline -o %t.none
++# RUN: llvm-bolt %t.exe --data %t.fdata --inline-hot-leaves --inline-limit=0 -o %t.limit
++# RUN: llvm-bolt %t.exe --inline-hot-leaves -o %t.noprof
++# RUN: llvm-objdump --disassemble-symbols=_start %t.base %t.off %t.none %t.limit %t.noprof \
++# RUN:   | FileCheck %s --check-prefix=KEEP
++# INFO: BOLT-INFO: inlined 100 calls at 1 call sites in 1 iteration(s). Change in binary size: 8 bytes.
++# HOT-LABEL: <_start>:
++# HOT-NOT: call
++# HOT: movabsq
++# HOT: addq
++# HOT: callq {{.*}}<too_large>
++# HOT: callq {{.*}}<low_coverage>
++# HOT: callq {{.*}}<stack_user>
++# HOT: callq {{.*}}<has_cfi>
++# HOT: callq {{.*}}<adjust_ret>
++# HOT: callq {{.*}}<not_leaf>
++# HOT: callq {{.*}}<multiple_blocks>
++# HOT: callq {{.*}}<pc_relative>
++# HOT: callq {{.*}}<cold>
++# KEEP-COUNT-5: callq {{.*}}<hot>
++
++.text
++.globl _start
++.type _start,@function
++_start:
++# FDATA: 0 [unknown] 0 1 _start 0 0 100
++  call hot
++  call too_large
++  call low_coverage
++  call stack_user
++  call has_cfi
++  call adjust_ret
++  call not_leaf
++  call multiple_blocks
++  call pc_relative
++  call cold
++  ret
++.size _start, .-_start
++
++.globl hot
++.type hot,@function
++hot:
++# FDATA: 0 [unknown] 0 1 hot 0 0 200
++  movabsq $0x123456789abcdef, %rax
++  addq %rdi, %rax
++  ret
++.size hot, .-hot
++
++.globl too_large
++.type too_large,@function
++too_large:
++# FDATA: 0 [unknown] 0 1 too_large 0 0 100
++  movabsq $0x123456789abcdef, %rax
++  incl %eax
++  incl %eax
++  ret
++.size too_large, .-too_large
++
++.globl low_coverage
++.type low_coverage,@function
++low_coverage:
++# FDATA: 0 [unknown] 0 1 low_coverage 0 0 201
++  incl %eax
++  ret
++.size low_coverage, .-low_coverage
++
++.globl stack_user
++.type stack_user,@function
++stack_user:
++# FDATA: 0 [unknown] 0 1 stack_user 0 0 100
++  movq (%rsp), %rax
++  ret
++.size stack_user, .-stack_user
++
++.globl has_cfi
++.type has_cfi,@function
++has_cfi:
++# FDATA: 0 [unknown] 0 1 has_cfi 0 0 100
++  .cfi_startproc
++  incl %eax
++  .cfi_remember_state
++  incl %eax
++  .cfi_restore_state
++  ret
++  .cfi_endproc
++.size has_cfi, .-has_cfi
++
++.globl adjust_ret
++.type adjust_ret,@function
++adjust_ret:
++# FDATA: 0 [unknown] 0 1 adjust_ret 0 0 100
++  retq $8
++.size adjust_ret, .-adjust_ret
++
++.globl not_leaf
++.type not_leaf,@function
++not_leaf:
++# FDATA: 0 [unknown] 0 1 not_leaf 0 0 100
++  call *%rcx
++  ret
++.size not_leaf, .-not_leaf
++
++.globl multiple_blocks
++.type multiple_blocks,@function
++multiple_blocks:
++# FDATA: 0 [unknown] 0 1 multiple_blocks 0 0 100
++  testl %edi, %edi
++  je 1f
++  incl %eax
++1:
++  ret
++.size multiple_blocks, .-multiple_blocks
++
++.globl pc_relative
++.type pc_relative,@function
++pc_relative:
++# FDATA: 0 [unknown] 0 1 pc_relative 0 0 100
++  leaq _start(%rip), %rax
++  ret
++.size pc_relative, .-pc_relative
++
++.globl cold
++.type cold,@function
++cold:
++  incl %eax
++  ret
++.size cold, .-cold

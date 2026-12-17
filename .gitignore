@@ -1,7 +1,10 @@
 /build/
+/results/
 /llvm-project/
-/scratch/
 perf.data*
 *.fdata
 *.tar
 *.tar.gz
+__pycache__/
+*.py[cod]
+.ruff_cache/

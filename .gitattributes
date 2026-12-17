@@ -1,0 +1,15 @@
+.gitignore text eol=lf
+.gitattributes text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.cc text eol=lf
+*.c text eol=lf
+*.patch text eol=lf
+*.cmd text eol=crlf
+*.csv text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+Dockerfile text eol=lf
+*.png binary
+*.pdf binary
